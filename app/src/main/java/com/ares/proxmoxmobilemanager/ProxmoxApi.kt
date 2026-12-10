@@ -383,11 +383,25 @@ class ProxmoxApi {
                     val type = item.optString("type", "interface")
                     val active = if (item.optBoolean("active", false)) "aktivno" else "neaktivno"
                     val autostart = if (item.optBoolean("autostart", false)) "autostart" else "bez autostarta"
-                    val address = listOf(item.optString("address"), item.optString("netmask"))
-                        .filter { it.isNotBlank() }.joinToString("/")
+                    val ipv4Address = item.optString("address").trim()
+                    val ipv4Mask = item.optString("netmask").trim()
+                    val ipv4 = ipv4Address.takeIf { it.isNotBlank() }?.let {
+                        it + if (ipv4Mask.isNotBlank() && !it.contains('/')) "/$ipv4Mask" else ""
+                    }.orEmpty()
+                    val ipv6Address = item.optString("address6").trim()
+                    val ipv6Mask = item.optString("netmask6").trim()
+                    val ipv6 = ipv6Address.takeIf { it.isNotBlank() }?.let {
+                        it + if (ipv6Mask.isNotBlank() && !it.contains('/')) "/$ipv6Mask" else ""
+                    }.orEmpty()
+                    val addresses = listOfNotNull(
+                        ipv4.takeIf { it.isNotBlank() }?.let { "IPv4: $it" },
+                        ipv6.takeIf { it.isNotBlank() }?.let { "IPv6: $it" }
+                    ).joinToString(" • ")
+                    val gateway = item.optString("gateway").takeIf { it.isNotBlank() }?.let { " • gateway: $it" }.orEmpty()
+                    val gateway6 = item.optString("gateway6").takeIf { it.isNotBlank() }?.let { " • gateway IPv6: $it" }.orEmpty()
                     val bridge = item.optString("bridge_ports").takeIf { it.isNotBlank() }?.let { " • portovi: $it" }.orEmpty()
                     add("$iface • $type • $active • $autostart" +
-                        (if (address.isNotBlank()) " • $address" else "") + bridge)
+                        (if (addresses.isNotBlank()) " • $addresses" else " • IP adresa nije konfigurirana") + gateway + gateway6 + bridge)
                 }
             }.sorted()
         }
@@ -550,51 +564,61 @@ class ProxmoxApi {
     suspend fun getGuestIpAddresses(base: String, connection: ProxmoxConnection, vm: ProxmoxVm): List<String> =
         withContext(Dispatchers.IO) {
             if (!vm.isRunning) return@withContext emptyList()
-            val endpoint = if (vm.isQemu) "qemu" else "lxc"
             val path = if (vm.isQemu) {
                 "/api2/json/nodes/${URLEncoder.encode(vm.node, "UTF-8")}/qemu/${vm.vmid}/agent/network-get-interfaces"
             } else {
                 "/api2/json/nodes/${URLEncoder.encode(vm.node, "UTF-8")}/lxc/${vm.vmid}/interfaces"
             }
-            val response = request(base, path, connection, 7000)
+            val response = request(base, path, connection, 10000)
             val data = response.optJSONObject("data")
-            val dataArray = response.optJSONArray("data")
-            val result = data?.optJSONArray("result") ?: dataArray
-            val addresses = linkedSetOf<String>()
-            if (result != null) {
-                for (i in 0 until result.length()) {
-                    val iface = result.optJSONObject(i) ?: continue
-                    val ips = iface.optJSONArray("ip-addresses") ?: continue
-                    for (j in 0 until ips.length()) {
-                        val ip = ips.optJSONObject(j) ?: continue
+            val interfaces = data?.optJSONArray("result")
+                ?: data?.optJSONArray("interfaces")
+                ?: response.optJSONArray("data")
+                ?: return@withContext emptyList()
+            val results = linkedSetOf<String>()
+            for (i in 0 until interfaces.length()) {
+                val iface = interfaces.optJSONObject(i) ?: continue
+                val name = iface.optString("name").ifBlank { iface.optString("iface") }
+                    .ifBlank { iface.optString("ifname") }.ifBlank { "Sučelje ${i + 1}" }
+                val addresses = linkedSetOf<String>()
+
+                // QEMU Guest Agent format: ip-addresses[].ip-address.
+                val qemuIps = iface.optJSONArray("ip-addresses")
+                if (qemuIps != null) {
+                    for (j in 0 until qemuIps.length()) {
+                        val ip = qemuIps.optJSONObject(j) ?: continue
                         val address = ip.optString("ip-address").trim()
                         val type = ip.optString("ip-address-type")
-                        if (address.isNotBlank() && address != "127.0.0.1" && address != "::1" &&
-                            !address.startsWith("169.254.") && !address.startsWith("fe80:") &&
+                        if (isUsableGuestIp(address) &&
                             (type.isBlank() || type.equals("ipv4", true) || type.equals("ipv6", true))) {
                             addresses.add(address)
                         }
                     }
                 }
-            }
-            // LXC interfaces responses commonly expose inet/inet6 arrays directly per interface.
-            val interfaces = data?.optJSONArray("interfaces") ?: dataArray
-            if (interfaces != null) {
-                for (i in 0 until interfaces.length()) {
-                    val iface = interfaces.optJSONObject(i) ?: continue
-                    for (key in listOf("inet", "inet6")) {
-                        val list = iface.optJSONArray(key) ?: continue
-                        for (j in 0 until list.length()) {
-                            val item = list.optJSONObject(j) ?: continue
-                            val address = item.optString("address").trim()
-                            if (address.isNotBlank() && address != "127.0.0.1" && address != "::1" &&
-                                !address.startsWith("169.254.") && !address.startsWith("fe80:")) addresses.add(address)
+
+                // LXC interfaces format: inet[] / inet6[] with address and prefix.
+                for (key in listOf("inet", "inet6")) {
+                    val list = iface.optJSONArray(key) ?: continue
+                    for (j in 0 until list.length()) {
+                        val item = list.optJSONObject(j) ?: continue
+                        val address = item.optString("address").trim()
+                        if (isUsableGuestIp(address)) {
+                            val prefix = item.optString("prefix").ifBlank { item.optString("prefixlen") }
+                                .ifBlank { item.optString("netmask") }.takeIf { it.isNotBlank() }
+                            addresses.add(if (prefix == null || address.contains('/')) address else "$address/$prefix")
                         }
                     }
                 }
+                addresses.forEach { results.add("$name • $it") }
             }
-            addresses.toList().sorted()
+            results.toList().sorted()
         }
+
+    private fun isUsableGuestIp(address: String): Boolean {
+        val ip = address.substringBefore('/').trim().lowercase()
+        if (ip.isBlank() || ip == "127.0.0.1" || ip == "::1") return false
+        return ip.contains('.') || ip.contains(':')
+    }
 
     suspend fun startVm(base: String, connection: ProxmoxConnection, vm: ProxmoxVm) {
         postAction(base, connection, vm, "start")

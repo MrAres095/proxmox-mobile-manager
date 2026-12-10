@@ -746,6 +746,69 @@ private fun Dashboard(
     val context = LocalContext.current
     val updater = remember { UpdateManager(context) }
     val scope = rememberCoroutineScope()
+    var guestIpAddresses by remember { mutableStateOf<Map<Int, List<String>>>(emptyMap()) }
+    var guestIpLoadingIds by remember { mutableStateOf<Set<Int>>(emptySet()) }
+    var guestIpMessages by remember { mutableStateOf<Map<Int, String>>(emptyMap()) }
+    var nodeNetworks by remember { mutableStateOf<Map<String, List<String>>>(emptyMap()) }
+    var nodeNetworkLoading by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var nodeNetworkMessages by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+
+    fun refreshGuestIps(vm: ProxmoxVm) {
+        if (!vm.isRunning) {
+            guestIpAddresses = guestIpAddresses - vm.vmid
+            guestIpMessages = guestIpMessages + (vm.vmid to "Guest je zaustavljen.")
+            return
+        }
+        guestIpLoadingIds = guestIpLoadingIds + vm.vmid
+        scope.launch {
+            try {
+                val result = api.getGuestIpAddresses(base, connection, vm)
+                guestIpAddresses = guestIpAddresses + (vm.vmid to result)
+                guestIpMessages = if (result.isEmpty()) guestIpMessages + (vm.vmid to
+                    if (vm.isQemu) "Nema IP adresa. Provjeri QEMU Guest Agent." else "Proxmox nije vratio IP adrese za ovaj LXC.")
+                    else guestIpMessages - vm.vmid
+            } catch (e: Exception) {
+                guestIpAddresses = guestIpAddresses - vm.vmid
+                guestIpMessages = guestIpMessages + (vm.vmid to
+                    if (vm.isQemu) "IP adrese nisu dostupne. Provjeri QEMU Guest Agent i dozvole." else "IP adrese ovog LXC-a trenutno nije moguće dohvatiti.")
+            } finally {
+                guestIpLoadingIds = guestIpLoadingIds - vm.vmid
+            }
+        }
+    }
+
+    fun refreshNodeNetwork(node: ProxmoxNode) {
+        if (!node.status.equals("online", true)) {
+            nodeNetworkMessages = nodeNetworkMessages + (node.node to "Node je offline.")
+            return
+        }
+        nodeNetworkLoading = nodeNetworkLoading + node.node
+        scope.launch {
+            try {
+                val result = api.getNodeNetwork(base, connection, node)
+                nodeNetworks = nodeNetworks + (node.node to result)
+                val hasAddress = result.any { it.contains("IPv4:") || it.contains("IPv6:") }
+                nodeNetworkMessages = if (hasAddress) nodeNetworkMessages - node.node else
+                    nodeNetworkMessages + (node.node to "Nema konfiguriranih IP adresa ili ih API ne može dohvatiti.")
+            } catch (e: Exception) {
+                nodeNetworks = nodeNetworks - node.node
+                nodeNetworkMessages = nodeNetworkMessages + (node.node to (e.message ?: "IP adrese nodea nisu dostupne."))
+            } finally {
+                nodeNetworkLoading = nodeNetworkLoading - node.node
+            }
+        }
+    }
+
+    LaunchedEffect(base, vms) {
+        guestIpAddresses = emptyMap()
+        guestIpMessages = vms.filterNot { it.isRunning }.associate { it.vmid to "Guest je zaustavljen." }
+        vms.filter { it.isRunning }.forEach { refreshGuestIps(it) }
+    }
+    LaunchedEffect(base, nodes) {
+        nodeNetworks = emptyMap()
+        nodes.forEach { refreshNodeNetwork(it) }
+    }
+
     var update by remember { mutableStateOf<AppUpdate?>(null) }
     var updateChecking by remember { mutableStateOf(false) }
     var updateInstalling by remember { mutableStateOf(false) }
@@ -1358,7 +1421,7 @@ private fun Dashboard(
                 items(typedVms, key = { it.node + "-" + it.type + "-" + it.vmid }) { vm ->
                 if (selectedGuestVmid == vm.vmid) {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        VmCard(vm, vmLoading, onVmAction, onConsole, onSnapshot, onDelete = { selected -> deleteGuestVm = selected; deleteGuestConfirmation = "" }, onEditConfig = { selected ->
+                        VmCard(vm, guestIpAddresses[vm.vmid].orEmpty(), guestIpLoadingIds.contains(vm.vmid), guestIpMessages[vm.vmid], { refreshGuestIps(vm) }, vmLoading, onVmAction, onConsole, onSnapshot, onDelete = { selected -> deleteGuestVm = selected; deleteGuestConfirmation = "" }, onEditConfig = { selected ->
                     editVm = selected
                 }, onSnapshots = { selected ->
                     snapshotsVm = selected
@@ -1447,7 +1510,14 @@ private fun Dashboard(
                 })
                     }
                 } else {
-                    GuestListRow(vm = vm, onClick = { selectedGuestVmid = vm.vmid })
+                    GuestListRow(
+                        vm = vm,
+                        ipAddresses = guestIpAddresses[vm.vmid].orEmpty(),
+                        ipLoading = guestIpLoadingIds.contains(vm.vmid),
+                        ipMessage = guestIpMessages[vm.vmid],
+                        onClick = { selectedGuestVmid = vm.vmid },
+                        onRefreshIps = { refreshGuestIps(vm) }
+                    )
                 }
                 }
                 }
@@ -1698,6 +1768,25 @@ private fun Dashboard(
                             }
                             LinearProgressIndicator(progress = { nodeMem / 100f }, modifier = Modifier.fillMaxWidth().height(7.dp), color = androidx.compose.ui.graphics.Color(0xFF35D07F), trackColor = androidx.compose.ui.graphics.Color(0xFF293940))
                             Text("${formatBytes(node.mem)} / ${formatBytes(node.maxMem)}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = androidx.compose.ui.graphics.Color(0xFF17252B))) {
+                            Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(Icons.Default.Lan, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(7.dp))
+                                    Text("IP ADRESE NODEA", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
+                                    IconButton(onClick = { refreshNodeNetwork(node) }, enabled = !nodeNetworkLoading.contains(node.node)) {
+                                        if (nodeNetworkLoading.contains(node.node)) CircularProgressIndicator(Modifier.size(17.dp), strokeWidth = 2.dp)
+                                        else Icon(Icons.Default.Refresh, contentDescription = "Osvježi IP adrese")
+                                    }
+                                }
+                                val nodeIpLines = nodeNetworks[node.node].orEmpty().filter { it.contains("IPv4:") || it.contains("IPv6:") }
+                                when {
+                                    nodeNetworkLoading.contains(node.node) && nodeIpLines.isEmpty() -> Text("Dohvaćam IP adrese…", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    nodeIpLines.isNotEmpty() -> nodeIpLines.forEach { Text(it, style = MaterialTheme.typography.bodySmall) }
+                                    else -> Text(nodeNetworkMessages[node.node] ?: "IP adrese nisu dostupne.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
                         }
                         Button(onClick = { onNodeOpen(node) }, modifier = Modifier.fillMaxWidth()) {
                             Icon(Icons.Default.Dns, null)
@@ -2253,7 +2342,24 @@ private fun Dashboard(
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Icon(Icons.Default.Lan, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(Modifier.width(7.dp))
-                                    Text("IP adrese", style = MaterialTheme.typography.titleSmall)
+                                    Text("IP adrese", modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                                    IconButton(
+                                        onClick = {
+                                            detailsIpLoading = true
+                                            detailsIpMessage = null
+                                            scope.launch {
+                                                try {
+                                                    detailsIps = api.getGuestIpAddresses(base, connection, vm)
+                                                    detailsIpMessage = if (detailsIps.isEmpty()) {
+                                                        if (vm.isQemu) "Nema IP adresa. Provjeri QEMU Guest Agent." else "Proxmox nije vratio IP adrese za ovaj LXC."
+                                                    } else null
+                                                } catch (e: Exception) {
+                                                    detailsIpMessage = e.message ?: "IP adrese nije moguće dohvatiti."
+                                                } finally { detailsIpLoading = false }
+                                            }
+                                        },
+                                        enabled = !detailsIpLoading && vm.isRunning
+                                    ) { Icon(Icons.Default.Refresh, contentDescription = "Osvježi IP adrese") }
                                 }
                                 when {
                                     detailsIpLoading -> Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -2836,7 +2942,7 @@ private fun NodeManagementDialog(base: String, connection: ProxmoxConnection, no
                         val success = statusText.contains("ok", ignoreCase = true) || statusText.contains("success", ignoreCase = true)
                         val failed = statusText.contains("error", ignoreCase = true) || statusText.contains("fail", ignoreCase = true) || statusText.contains("failed", ignoreCase = true)
                         val statusColor = if (success) androidx.compose.ui.graphics.Color(0xFF35B879) else if (failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
-                        val startedAt = if (task.startTime > 0) java.text.SimpleDateFormat("dd.MM.yyyy • HH:mm", java.util.Locale.getDefault()).format(java.util.Date(task.startTime * 1000)) else "Vrijeme nije dostupno"
+                        val startedAt = if (task.startTime > 0) java.text.SimpleDateFormat("dd.MM.yyyy • HH:mm", java.util.Locale.ROOT).format(java.util.Date(task.startTime * 1000)) else "Vrijeme nije dostupno"
                         Card(
                             modifier = Modifier.fillMaxWidth().clickable { openTaskLog(task) },
                             shape = MaterialTheme.shapes.large,
@@ -3241,6 +3347,10 @@ private fun NodeShellScreen(base: String, connection: ProxmoxConnection, node: P
 @Composable
 private fun VmCard(
     vm: ProxmoxVm,
+    ipAddresses: List<String>,
+    ipLoading: Boolean,
+    ipMessage: String?,
+    onRefreshIps: () -> Unit,
     busy: Boolean,
     onAction: (ProxmoxVm, VmAction) -> Unit,
     onConsole: (ProxmoxVm) -> Unit,
@@ -3315,6 +3425,24 @@ private fun VmCard(
                 Text(formatBytes(vm.mem) + " / " + formatBytes(vm.maxMem), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             if (vm.maxDisk > 0) Text("Disk: " + formatBytes(vm.maxDisk), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = androidx.compose.ui.graphics.Color(0xFF17252B))) {
+                Column(Modifier.fillMaxWidth().padding(11.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.Lan, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(7.dp))
+                        Text("IP ADRESE", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
+                        IconButton(onClick = onRefreshIps, enabled = !ipLoading && vm.isRunning) {
+                            if (ipLoading) CircularProgressIndicator(Modifier.size(17.dp), strokeWidth = 2.dp)
+                            else Icon(Icons.Default.Refresh, contentDescription = "Osvježi IP adrese")
+                        }
+                    }
+                    when {
+                        ipLoading && ipAddresses.isEmpty() -> Text("Dohvaćam IP adrese…", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        ipAddresses.isNotEmpty() -> ipAddresses.forEach { Text(it, style = MaterialTheme.typography.bodySmall) }
+                        else -> Text(ipMessage ?: "IP adrese nisu dostupne.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
             Spacer(Modifier.height(2.dp))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton({ onConsole(vm) }, enabled = !busy, modifier = Modifier.weight(1f)) { Icon(Icons.Default.Terminal, null); Spacer(Modifier.width(4.dp)); Text("Konzola") }
@@ -3481,7 +3609,14 @@ private fun VmCard(
 }
 
 @Composable
-private fun GuestListRow(vm: ProxmoxVm, onClick: () -> Unit) {
+private fun GuestListRow(
+    vm: ProxmoxVm,
+    ipAddresses: List<String>,
+    ipLoading: Boolean,
+    ipMessage: String?,
+    onClick: () -> Unit,
+    onRefreshIps: () -> Unit
+) {
     val cpuPercent = (vm.cpu * 100.0).toFloat().coerceIn(0f, 100f)
     val memoryPercent = if (vm.maxMem > 0L) (vm.mem.toDouble() / vm.maxMem.toDouble() * 100.0).toFloat().coerceIn(0f, 100f) else 0f
     val darkCard = androidx.compose.ui.graphics.Color(0xFF1D1D1F)
@@ -3504,6 +3639,20 @@ private fun GuestListRow(vm: ProxmoxVm, onClick: () -> Unit) {
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     LinearProgressIndicator(progress = { memoryPercent / 100f }, modifier = Modifier.fillMaxWidth().height(5.dp), color = androidx.compose.ui.graphics.Color(0xFF35C759), trackColor = track)
                     Text(memoryPercent.toInt().toString() + "% od " + formatBytes(vm.maxMem), style = MaterialTheme.typography.bodySmall, color = androidx.compose.ui.graphics.Color(0xFF98989D), maxLines = 1)
+                }
+            }
+            Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Icon(Icons.Default.Lan, contentDescription = null, tint = androidx.compose.ui.graphics.Color(0xFF35C759), modifier = Modifier.size(16.dp))
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    when {
+                        ipLoading && ipAddresses.isEmpty() -> Text("Dohvaćam IP adrese…", style = MaterialTheme.typography.bodySmall, color = androidx.compose.ui.graphics.Color(0xFF98989D))
+                        ipAddresses.isNotEmpty() -> ipAddresses.forEach { Text(it, style = MaterialTheme.typography.bodySmall, color = androidx.compose.ui.graphics.Color(0xFFE5E5EA)) }
+                        else -> Text(ipMessage ?: "IP adrese nisu dostupne.", style = MaterialTheme.typography.bodySmall, color = androidx.compose.ui.graphics.Color(0xFF98989D))
+                    }
+                }
+                IconButton(onClick = onRefreshIps, enabled = !ipLoading && vm.isRunning, modifier = Modifier.size(28.dp)) {
+                    if (ipLoading) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 2.dp)
+                    else Icon(Icons.Default.Refresh, contentDescription = "Osvježi IP adrese", tint = androidx.compose.ui.graphics.Color(0xFF98989D), modifier = Modifier.size(17.dp))
                 }
             }
         }
@@ -3784,4 +3933,3 @@ private fun ConsoleScreen(base:String,connection:ProxmoxConnection,vm:ProxmoxVm,
         }
     }
 }
-
